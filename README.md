@@ -6,7 +6,7 @@
 - `nikki` + `luci-app-nikki`
 - `luci-app-openclash`（占位，订阅自行在 LuCI 填）
 - `smartdns` + `luci-app-smartdns`
-- `adguardhome` + `luci-app-adguardhome`
+- `adguardhome`（luci-app-adguardhome 不在官方 24.10.0 源，需首次启动后用 iStore 商店装）
 - `firewall4`（24.10 默认即为 nftables 防火墙）
 
 产出为 **GPT + EFI + combined-efi** 形态的 `.img.gz`，与你原始镜像形态一致，可直接写盘 / 进虚拟机。
@@ -33,9 +33,12 @@
 
 - **firewall4**：24.10 默认就是 nftables，已锁定。
 - **smartdns**：启用，监听 `127.0.0.1#6666`，`dnsmasq` 转发到它做国内外分流/加速。
-- **AdGuardHome**：已预装但**不自动接管 53 口**（避免与 dnsmasq 冲突）。
+- **adguardhome**：二进制已预装但**不自动接管 53 口**（避免与 dnsmasq 冲突）。
   想用时：LuCI → 服务 → AdGuardHome 启用，上游 DNS 填 `127.0.0.1#6666`。
-- **OpenClash**：已预装，占位配置。订阅在 LuCI → 服务 → OpenClash 里填。
+  （luci-app-adguardhome 不在官方 24.10.0 源，需在 iStore 商店额外安装其 LuCI 界面。）
+- **nikki / OpenClash**：尽力预装；若预编译 ipk 与本次内核 kmod 不匹配导致 `make image` 失败，
+  安全网会自动去掉它们重构建，装好系统后用 iStore 商店安装（商店版与本内核匹配，最稳）。
+  订阅/配置在 LuCI → 服务里填。
 
 > 这样设计是为了**首次启动 DNS 不崩**。等你在 LuCI 里确认拓扑后再微调。
 
@@ -46,7 +49,7 @@
 `scripts/preflight.sh` 在构建前执行，按优先级解析 `packages.txt` 里的每个包：
 
 1. **先用 ImageBuilder 自带源**（iStoreOS 官方源，最匹配本次内核）。
-2. 缺的从 **openwrt.ai 24.10** 标准二进制源补（`smartdns` / `adguardhome` 等）。
+2. 缺的从 **OpenWrt 24.10.0 官方 x86_64 源**补（`smartdns` / `adguardhome` 等）。
 3. `nikki` / `luci-app-nikki` 仍缺失则直接下载对应 ipk 进本地包目录。
 4. `luci-app-openclash` 仍缺失则从 **vernesong/OpenClash GitHub 发布**下载 ipk 兜底。
 

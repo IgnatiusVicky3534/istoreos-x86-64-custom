@@ -75,6 +75,65 @@ mkdir -p "$CUSTOM"
 
 gen_index() {
   local d="$1"
+  # 优先用 python3 从 ipk 的 control 段生成合法 Packages 索引（runner 自带 python3，最稳）
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$d" <<'PYEOF'
+import sys, os, tarfile, hashlib
+d = sys.argv[1]
+entries = []
+for fn in sorted(os.listdir(d)):
+    if not fn.endswith('.ipk'):
+        continue
+    path = os.path.join(d, fn)
+    try:
+        with tarfile.open(path) as t:
+            cm = None
+            for m in t.getmembers():
+                if m.name.endswith('control.tar.gz') or m.name.endswith('control.tar.xz'):
+                    cm = m; break
+            if cm is None:
+                continue
+            mode = 'r:gz' if cm.name.endswith('.gz') else 'r:xz'
+            with tarfile.open(fileobj=t.extractfile(cm), mode=mode) as cf:
+                cname = None
+                for x in cf.getmembers():
+                    if x.name.endswith('/control') or x.name == 'control':
+                        cname = x.name; break
+                if cname is None:
+                    continue
+                data = cf.extractfile(cname).read().decode('utf-8', 'replace')
+    except Exception as e:
+        sys.stderr.write('skip %s: %s\n' % (fn, e)); continue
+    cur = {}; lastk = None
+    for line in data.splitlines():
+        if line.startswith(' '):
+            if lastk: cur[lastk] += '\n' + line
+            continue
+        if ':' in line:
+            k, v = line.split(':', 1); cur[k.strip()] = v.strip(); lastk = k.strip()
+    if 'Package' not in cur:
+        continue
+    raw = open(path, 'rb').read()
+    lines = []
+    for k in ('Package', 'Version', 'Depends', 'Provides', 'Section', 'Architecture', 'Installed-Size', 'Description'):
+        if cur.get(k): lines.append('%s: %s' % (k, cur[k]))
+    lines.append('Filename: %s' % fn)
+    lines.append('Size: %d' % len(raw))
+    lines.append('MD5Sum: %s' % hashlib.md5(raw).hexdigest())
+    lines.append('SHA256sum: %s' % hashlib.sha256(raw).hexdigest())
+    entries.append('\n'.join(lines))
+if entries:
+    with open(os.path.join(d, 'Packages'), 'w') as f:
+        f.write('\n'.join(entries) + '\n')
+    sys.stderr.write('gen_index: wrote %d entries\n' % len(entries))
+    sys.exit(0)
+else:
+    sys.stderr.write('gen_index: no ipk entries found\n')
+    sys.exit(1)
+PYEOF
+    [ -s "$d/Packages" ] && return 0
+  fi
+  # 兜底：尝试系统/IB 自带 opkg-make-index
   if [ -x "$IB_DIR/staging_dir/host/bin/opkg-make-index" ]; then
     ( cd "$d" && "$IB_DIR/staging_dir/host/bin/opkg-make-index" . > Packages 2>/dev/null ) && [ -s "$d/Packages" ] && return 0
   fi
