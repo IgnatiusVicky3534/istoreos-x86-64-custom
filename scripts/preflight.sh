@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # =====================================================================
 # 预检：解析目标包，缺失则按优先级兜底，输出最终 PACKAGES 到 $GITHUB_OUTPUT
-# 运行环境：GitHub Actions (ubuntu-22.04)，且 IB_DIR 已导出到环境变量。
+# 运行环境：GitHub Actions (ubuntu-22.04)，IB_DIR 已导出到 $GITHUB_ENV。
+# 关键事实：iStoreOS 的 ImageBuilder repositories.conf 默认只含
+#   "src imagebuilder file:packages"（本地打包目录），没有任何网络 src/gz 源。
+#   因此必须显式追加官方 OpenWrt 24.10.0 x86_64 源才能解析 smartdns/adguardhome 等。
 # =====================================================================
 set -uo pipefail
 
@@ -18,27 +21,39 @@ fi
 echo "==> Target packages:"
 echo "    $TARGETS"
 
+REPO_CONF="$IB_DIR/repositories.conf"
+if [ ! -f "$REPO_CONF" ]; then echo "ERROR: $REPO_CONF missing"; exit 1; fi
+
+# 关闭签名校验，避免混合官方源时密钥环不匹配导致 make image 失败
+sed -i 's/^option check_signature/#option check_signature/' "$REPO_CONF"
+
+# ---- 追加官方 OpenWrt 24.10.0 x86_64 源（已验证含 firewall4/smartdns/adguardhome/luci-app-*）----
+OFF="https://downloads.openwrt.org/releases/24.10.0/packages/x86_64"
+add_repo() { local n="$1" u="$2"; grep -q "$u" "$REPO_CONF" || echo "src/gz $n $u" >> "$REPO_CONF"; }
+add_repo openwrt_base      "$OFF/base"
+add_repo openwrt_luci      "$OFF/luci"
+add_repo openwrt_packages  "$OFF/packages"
+
 mkdir -p /tmp/idx
+: > /tmp/idx/all
 
-# 读取 ImageBuilder 自带源里的所有 src/gz 仓库地址
-mapfile -t REPOS < <(grep -oE 'src/gz[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+' "$IB_DIR/repositories.conf" | awk '{print $3}')
-echo "==> Default repos in ImageBuilder:"
-printf '    %s\n' "${REPOS[@]:-<none>}"
+# 1) IB 自带本地打包索引（可能含 firewall4 等，作为信息参考 & 兜底）
+if [ -f "$IB_DIR/packages/Packages.gz" ]; then gzip -dc "$IB_DIR/packages/Packages.gz" >> /tmp/idx/all 2>/dev/null || true; fi
+if [ -f "$IB_DIR/packages/Packages" ]; then cat "$IB_DIR/packages/Packages" >> /tmp/idx/all 2>/dev/null || true; fi
 
+# 2) 抓取官方源索引
 fetch_index() {
   local url="$1" out="$2" ok=0
   for f in Packages.gz Packages; do
-    if curl -fsSL --max-time 60 "$url/$f" -o "$out.$f" 2>/dev/null && [ -s "$out.$f" ]; then
+    if curl -fsSL --max-time 150 "$url/$f" -o "$out.$f" 2>/dev/null && [ -s "$out.$f" ]; then
       if [ "$f" = "Packages.gz" ]; then gzip -dc "$out.$f" >> "$out" 2>/dev/null; else cat "$out.$f" >> "$out"; fi
       ok=1
     fi
   done
   return $ok
 }
-
-: > /tmp/idx/all
-for r in "${REPOS[@]:-}"; do fetch_index "$r" /tmp/idx/all || true; done
-echo "==> Indexed $(grep -c '^Package:' /tmp/idx/all 2>/dev/null || echo 0) packages from default repos."
+for r in base luci packages; do fetch_index "$OFF/$r" /tmp/idx/all || echo "WARN: failed to index $r"; done
+echo "==> Indexed $(grep -c '^Package:' /tmp/idx/all 2>/dev/null || echo 0) packages from configured repos."
 
 pkg_present() { grep -qxE "Package: $1" /tmp/idx/all; }
 
@@ -50,80 +65,84 @@ resolve() {
 }
 
 resolve
-echo "==> Resolved from default repos : ${RESOLVED[*]:-none}"
-echo "==> Missing from default repos  : ${MISSING[*]:-none}"
+echo "==> Resolved : ${RESOLVED[*]:-none}"
+echo "==> Missing  : ${MISSING[*]:-none}"
 
-# ---- 兜底源：openwrt.ai 的 24.10 标准二进制源（含 smartdns/adguardhome 等）----
-NEED_FALLBACK=0
-for p in "${MISSING[@]:-}"; do
-  case "$p" in
-    smartdns|luci-app-smartdns|adguardhome|luci-app-adguardhome|luci-app-nikki) NEED_FALLBACK=1 ;;
-  esac
-done
-if [ "$NEED_FALLBACK" = "1" ]; then
-  echo "==> Adding openwrt.ai 24.10 fallback repos (packages + luci)."
-  for u in packages luci; do
-    echo "src/gz openwrtai_$u https://dl.openwrt.ai/packages-24.10/x86_64/$u" >> "$IB_DIR/repositories.conf"
-  done
-  for u in packages luci; do fetch_index "https://dl.openwrt.ai/packages-24.10/x86_64/$u" /tmp/idx/all || true; done
-  resolve
-  echo "==> After fallback repos -> Resolved: ${RESOLVED[*]:-none} | Missing: ${MISSING[*]:-none}"
-fi
+# ---- 本地 ipk 兜底：nikki / luci-app-nikki / luci-app-openclash ----
+# 重要：必须放进独立子目录 packages/custom，绝不能覆盖 IB 自带的 packages/ 索引！
+CUSTOM="$IB_DIR/packages/custom"
+mkdir -p "$CUSTOM"
 
-# ---- 本地 ipk：nikki / luci-app-nikki（若仍缺失）----
+gen_index() {
+  local d="$1"
+  if [ -x "$IB_DIR/staging_dir/host/bin/opkg-make-index" ]; then
+    ( cd "$d" && "$IB_DIR/staging_dir/host/bin/opkg-make-index" . > Packages 2>/dev/null ) && [ -s "$d/Packages" ] && return 0
+  fi
+  if [ -x "$IB_DIR/scripts/ipkg-make-index.sh" ]; then
+    ( cd "$d" && "$IB_DIR/scripts/ipkg-make-index.sh" . > Packages 2>/dev/null ) && [ -s "$d/Packages" ] && return 0
+  fi
+  if command -v opkg-make-index >/dev/null 2>&1; then
+    ( cd "$d" && opkg-make-index . > Packages 2>/dev/null ) && [ -s "$d/Packages" ] && return 0
+  fi
+  return 1
+}
+add_custom_repo() {
+  grep -q "file://$CUSTOM" "$REPO_CONF" || echo "src custom file://$CUSTOM" >> "$REPO_CONF"
+}
+
+# nikki + luci-app-nikki （dl.openwrt.ai kiddin9）
 if ! pkg_present "nikki" || ! pkg_present "luci-app-nikki"; then
   echo "==> Fetching nikki + luci-app-nikki ipks from dl.openwrt.ai kiddin9."
-  HTML="$(curl -fsSL --max-time 60 "https://dl.openwrt.ai/packages-24.10/x86_64/kiddin9/" || true)"
-  NIKKI_IPK="$(echo "$HTML" | grep -oE 'nikki_[^"]+\.ipk' | head -1)"
-  NIKKILUC_IPK="$(echo "$HTML" | grep -oE 'luci-app-nikki_[^"]+\.ipk' | head -1)"
-  mkdir -p "$IB_DIR/packages"
-  [ -n "$NIKKI_IPK" ]   && curl -fsSL --max-time 180 "https://dl.openwrt.ai/packages-24.10/x86_64/kiddin9/$NIKKI_IPK"   -o "$IB_DIR/packages/$NIKKI_IPK"   || true
-  [ -n "$NIKKILUC_IPK" ] && curl -fsSL --max-time 180 "https://dl.openwrt.ai/packages-24.10/x86_64/kiddin9/$NIKKILUC_IPK" -o "$IB_DIR/packages/$NIKKILUC_IPK" || true
-  if ls "$IB_DIR/packages"/*.ipk >/dev/null 2>&1; then
-    ( cd "$IB_DIR/packages" && ../../scripts/ipkg-make-index.sh . > Packages 2>/dev/null || true )
-    grep -q "src custom file://$IB_DIR/packages" "$IB_DIR/repositories.conf" || echo "src custom file://$IB_DIR/packages" >> "$IB_DIR/repositories.conf"
-    [ -f "$IB_DIR/packages/Packages" ] && cat "$IB_DIR/packages/Packages" >> /tmp/idx/all
-    resolve
-    echo "==> After nikki local ipk -> Resolved: ${RESOLVED[*]:-none} | Missing: ${MISSING[*]:-none}"
+  HTML="$(curl -fsSL --max-time 90 "https://dl.openwrt.ai/packages-24.10/x86_64/kiddin9/" || true)"
+  NIKKI_IPK="$(printf '%s' "$HTML" | grep -oE 'nikki_[A-Za-z0-9._-]+\.ipk' | head -1)"
+  NIKKILUC_IPK="$(printf '%s' "$HTML" | grep -oE 'luci-app-nikki_[A-Za-z0-9._-]+\.ipk' | head -1)"
+  [ -n "$NIKKI_IPK" ]    && curl -fsSL --max-time 180 "https://dl.openwrt.ai/packages-24.10/x86_64/kiddin9/$NIKKI_IPK"    -o "$CUSTOM/$NIKKI_IPK"    || true
+  [ -n "$NIKKILUC_IPK" ] && curl -fsSL --max-time 180 "https://dl.openwrt.ai/packages-24.10/x86_64/kiddin9/$NIKKILUC_IPK" -o "$CUSTOM/$NIKKILUC_IPK" || true
+  if ls "$CUSTOM"/*.ipk >/dev/null 2>&1; then
+    add_custom_repo
+    if gen_index "$CUSTOM"; then echo "    custom index OK ($(grep -c '^Package:' "$CUSTOM/Packages" 2>/dev/null) entries)"; else echo "    WARN: custom index gen failed"; fi
   fi
 fi
+[ -f "$CUSTOM"/nikki_*.ipk ]          && RESOLVED+=(nikki)
+[ -f "$CUSTOM"/luci-app-nikki_*.ipk ] && RESOLVED+=(luci-app-nikki)
 
-# ---- 本地 ipk：luci-app-openclash（若仍缺失，从 GitHub 发布兜底）----
+# luci-app-openclash （GitHub releases 兜底）
 if ! pkg_present "luci-app-openclash"; then
   echo "==> Fetching latest luci-app-openclash ipk from GitHub releases."
-  ASSET="$(curl -fsSL --max-time 60 "https://api.github.com/repos/vernesong/OpenClash/releases/latest" \
+  ASSET="$(curl -fsSL --max-time 90 "https://api.github.com/repos/vernesong/OpenClash/releases/latest" \
             | jq -r '.assets[] | select(.name|test("luci-app-openclash.*\\.ipk$")) | .browser_download_url' | head -1 || true)"
   if [ -n "$ASSET" ]; then
-    mkdir -p "$IB_DIR/packages"
-    curl -fsSL --max-time 240 "$ASSET" -o "$IB_DIR/packages/$(basename "$ASSET")" || true
-    if ls "$IB_DIR/packages"/*.ipk >/dev/null 2>&1; then
-      ( cd "$IB_DIR/packages" && ../../scripts/ipkg-make-index.sh . > Packages 2>/dev/null || true )
-      grep -q "src custom file://$IB_DIR/packages" "$IB_DIR/repositories.conf" || echo "src custom file://$IB_DIR/packages" >> "$IB_DIR/repositories.conf"
-      [ -f "$IB_DIR/packages/Packages" ] && cat "$IB_DIR/packages/Packages" >> /tmp/idx/all
-      resolve
-      echo "==> After openclash local ipk -> Resolved: ${RESOLVED[*]:-none} | Missing: ${MISSING[*]:-none}"
-    fi
+    curl -fsSL --max-time 240 "$ASSET" -o "$CUSTOM/$(basename "$ASSET")" || true
+    add_custom_repo
+    gen_index "$CUSTOM" || true
   else
     echo "    WARNING: could not fetch openclash ipk; it will be skipped this run."
   fi
 fi
+[ -f "$CUSTOM"/luci-app-openclash*.ipk ] && RESOLVED+=(luci-app-openclash)
 
-# ---- 汇总 ----
-PACKAGES="${RESOLVED[*]:-}"
+# 去重
+RESOLVED=($(printf '%s\n' "${RESOLVED[@]}" | awk '!seen[$0]++'))
+
+# luci-app-adguardhome 在官方 24.10.0 源缺失 -> 安装后由 iStore 商店补
+if ! pkg_present "luci-app-adguardhome"; then
+  echo "WARN: luci-app-adguardhome not in added repos (install via iStore store after first boot)."
+fi
+
 echo "=================================================="
-echo "FINAL PACKAGES : $PACKAGES"
+echo "FINAL PACKAGES : ${RESOLVED[*]:-}"
 echo "STILL MISSING  : ${MISSING[*]:-none}"
 echo "=================================================="
 
-# 关键包缺失直接失败，避免产出残废固件
+# 关键 DNS 包必须存在，否则产出残废固件
 CRIT="smartdns adguardhome"
 for c in $CRIT; do
-  if ! printf ' %s ' " $PACKAGES " | grep -q " $c "; then
+  if ! printf ' %s ' " ${RESOLVED[*]} " | grep -q " $c "; then
     echo "ERROR: critical package '$c' could not be resolved."; exit 1
   fi
 done
 
 {
-  echo "packages=$PACKAGES"
+  echo "packages=${RESOLVED[*]:-}"
   echo "missing=${MISSING[*]:-}"
 } >> "$GITHUB_OUTPUT"

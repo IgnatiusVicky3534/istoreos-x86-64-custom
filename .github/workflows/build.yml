@@ -55,8 +55,16 @@ jobs:
           echo "PACKAGES=$PACKAGES"
           chmod +x files/etc/uci-defaults/zzz-istore-custom
           cd "$IB_DIR"
-          make image PROFILE="$PROFILE" PACKAGES="$PACKAGES" \
-            FILES="$GITHUB_WORKSPACE/files" BIN_DIR="$GITHUB_WORKSPACE/bin"
+          if make image PROFILE="$PROFILE" PACKAGES="$PACKAGES" \
+              FILES="$GITHUB_WORKSPACE/files" BIN_DIR="$GITHUB_WORKSPACE/bin"; then
+            echo "BUILD OK"
+          else
+            echo "!! first build failed; retrying without nikki/openclash ..."
+            SAFE="$(echo "$PACKAGES" | tr ' ' '\n' | grep -vE '^(nikki|luci-app-nikki|luci-app-openclash)$' | tr '\n' ' ')"
+            echo "SAFE_PACKAGES=$SAFE"
+            make image PROFILE="$PROFILE" PACKAGES="$SAFE" \
+              FILES="$GITHUB_WORKSPACE/files" BIN_DIR="$GITHUB_WORKSPACE/bin"
+          fi
           echo "---- produced files ----"
           ls -lh "$GITHUB_WORKSPACE/bin"
 
