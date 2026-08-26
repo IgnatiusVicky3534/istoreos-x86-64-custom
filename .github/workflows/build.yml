@@ -36,7 +36,7 @@ jobs:
           wget -q "$IB_URL" -O ib.tar.zst
           mkdir -p ib
           tar --zstd -xf ib.tar.zst -C ib
-          IB_DIR="$(ls -d ib/istoreos-imagebuilder-x86-64.Linux-x86_64)"
+          IB_DIR="$(realpath "ib/istoreos-imagebuilder-x86-64.Linux-x86_64")"
           echo "IB_DIR=$IB_DIR" >> "$GITHUB_ENV"
 
       - name: Show repositories.conf
@@ -50,7 +50,9 @@ jobs:
         run: |
           IB_DIR="$IB_DIR"
           PACKAGES="${{ steps.preflight.outputs.packages }}"
-          PROFILE="$(basename "$(ls "$IB_DIR"/*.manifest | head -1)" .manifest | sed -E 's/^istoreos-x86-64-//')"
+          PROFILE_MANIFEST="$(find "$IB_DIR" -maxdepth 2 -name '*.manifest' | head -1)"
+          PROFILE="$(basename "$PROFILE_MANIFEST" .manifest | sed -E 's/^istoreos-x86-64-//')"
+          [ -z "$PROFILE" ] && PROFILE=generic
           echo "PROFILE=$PROFILE"
           echo "PACKAGES=$PACKAGES"
           chmod +x files/etc/uci-defaults/zzz-istore-custom
