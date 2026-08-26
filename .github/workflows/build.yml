@@ -1,0 +1,68 @@
+name: Build iStoreOS x86-64 (nikki / openclash / smartdns / AdGuardHome / fw4)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+      - 'packages.txt'
+      - 'files/**'
+      - 'scripts/**'
+      - 'README.md'
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  IB_URL: "https://fw.koolcenter.com/iStoreOS/ib/x86_64/istoreos-imagebuilder-x86-64.Linux-x86_64.tar.zst"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            wget ca-certificates tar zstd xz-utils curl gzip jq \
+            fakeroot file dosfstools mtools
+
+      - name: Download & extract iStoreOS x86-64 ImageBuilder
+        run: |
+          wget -q "$IB_URL" -O ib.tar.zst
+          mkdir -p ib
+          tar --zstd -xf ib.tar.zst -C ib
+          IB_DIR="$(ls -d ib/istoreos-imagebuilder-x86-64.Linux-x86_64)"
+          echo "IB_DIR=$IB_DIR" >> "$GITHUB_ENV"
+
+      - name: Show repositories.conf
+        run: cat "$IB_DIR/repositories.conf"
+
+      - name: Preflight - resolve packages
+        id: preflight
+        run: bash scripts/preflight.sh
+
+      - name: Build image
+        run: |
+          IB_DIR="$IB_DIR"
+          PACKAGES="${{ steps.preflight.outputs.packages }}"
+          PROFILE="$(basename "$(ls "$IB_DIR"/*.manifest | head -1)" .manifest | sed -E 's/^istoreos-x86-64-//')"
+          echo "PROFILE=$PROFILE"
+          echo "PACKAGES=$PACKAGES"
+          chmod +x files/etc/uci-defaults/zzz-istore-custom
+          cd "$IB_DIR"
+          make image PROFILE="$PROFILE" PACKAGES="$PACKAGES" \
+            FILES="$GITHUB_WORKSPACE/files" BIN_DIR="$GITHUB_WORKSPACE/bin"
+          echo "---- produced files ----"
+          ls -lh "$GITHUB_WORKSPACE/bin"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: istoreos-x86-64-custom
+          path: bin
+          if-no-files-found: error

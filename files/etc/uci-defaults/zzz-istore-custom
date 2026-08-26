@@ -1,0 +1,46 @@
+#!/bin/sh
+# =====================================================================
+# iStoreOS 首次启动默认设置（zzz 前缀保证最后执行，执行完自删）
+# 作用：firewall4 默认 / smartdns 作为 dnsmasq 上游做 DNS 优化分流 /
+#       AdGuardHome 与 OpenClash 仅预装，在 LuCI 里按需启用。
+# 仅使用 POSIX sh 语法。
+# =====================================================================
+set -e
+
+# ---- Firewall4（24.10 默认即为 nftables，这里确认存在）----
+if command -v fw4 >/dev/null 2>&1; then
+  echo "firewall4 active: $(fw4 --version 2>/dev/null || echo ok)"
+fi
+
+# ---- SmartDNS：作为 dnsmasq 上游（端口 6666），做国内外分流/加速 ----
+if [ -x /etc/init.d/smartdns ]; then
+  uci -q set smartdns.@smartdns[0].port='6666'
+  uci -q set smartdns.@smartdns[0].enable='1'
+  uci -q commit smartdns
+  /etc/init.d/smartdns enable
+
+  # dnsmasq 转发到 smartdns
+  uci -q set dhcp.@dnsmasq[0].noresolv='1'
+  uci -q set dhcp.@dnsmasq[0].cachesize='1000'
+  uci -q del_list dhcp.@dnsmasq[0].server='127.0.0.1#6666' 2>/dev/null || true
+  uci -q add_list dhcp.@dnsmasq[0].server='127.0.0.1#6666'
+  uci -q commit dhcp
+  echo "SmartDNS enabled (port 6666); dnsmasq forwards to it."
+else
+  echo "smartdns not installed; skip DNS wiring."
+fi
+
+# ---- AdGuardHome：已预装但不自动接管 53 口，避免与 dnsmasq 冲突 ----
+# 启用方式：LuCI -> 服务 -> AdGuardHome，把上游 DNS 设为 127.0.0.1#6666
+if [ -x /etc/init.d/adguardhome ]; then
+  echo "AdGuardHome present. Enable it in LuCI and set upstream to 127.0.0.1#6666."
+fi
+
+# ---- OpenClash：已预装，占位配置，订阅在 LuCI 里填 ----
+if [ -x /etc/init.d/openclash ]; then
+  echo "OpenClash present. Add your subscription/config in LuCI (Services -> OpenClash)."
+fi
+
+# 自清理，避免重复执行
+rm -f /etc/uci-defaults/zzz-istore-custom
+exit 0
