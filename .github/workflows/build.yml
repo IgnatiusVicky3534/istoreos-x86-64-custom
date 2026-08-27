@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install host tools
         run: |
@@ -71,7 +71,7 @@ jobs:
           ls -lh "$GITHUB_WORKSPACE/bin"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: istoreos-x86-64-custom
           path: bin
